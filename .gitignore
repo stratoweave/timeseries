@@ -1,0 +1,6 @@
+.build
+build.zig*
+.acton.lock
+.actonc.lock
+.acton.compile.lock
+out

@@ -1,0 +1,267 @@
+import testing
+import time
+
+
+def _window_start(latest: time.Instant, window_s: int) -> time.Instant:
+    return latest.sub(time.Duration(window_s, 0, latest.clock))
+
+
+def _elapsed_us(start: time.Instant, end: time.Instant) -> int:
+    elapsed = end.since(start)
+    return elapsed.second * 1000000 + elapsed.attosecond // 10**12
+
+
+class TimeSeries[T] (object):
+    samples: list[(time.Instant, T)]
+    max_samples: int
+
+    mut def __init__(self, samples: ?list[(time.Instant, T)] = None, max_samples: int = 1000):
+        if max_samples <= 0:
+            raise ValueError("max_samples must be positive")
+        self.max_samples = max_samples
+        self.samples = samples.copy() if samples is not None else []
+        self._trim()
+
+    mut def _trim(self):
+        while len(self.samples) > self.max_samples:
+            self.samples.pop(0)
+
+    def points(self) -> list[(time.Instant, T)]:
+        return self.samples.copy()
+
+    def size(self) -> int:
+        return len(self.samples)
+
+    mut def clear(self):
+        self.samples.clear()
+
+    mut def add(self, value: T, ts: ?time.Instant = None) -> time.Instant:
+        sample_ts: time.Instant = time.monotonic()
+        if ts is not None:
+            sample_ts = ts
+        latest = self.latest()
+        if latest is not None:
+            if not sample_ts.comparable(latest.0):
+                raise ValueError("Sample timestamp is not comparable to existing timestamps")
+            if sample_ts < latest.0:
+                raise ValueError("Sample timestamp must not move backwards")
+        self.samples.append((sample_ts, value))
+        self._trim()
+        return sample_ts
+
+    def latest(self) -> ?(time.Instant, T):
+        if len(self.samples) == 0:
+            return None
+        return self.samples[len(self.samples) - 1]
+
+    def oldest(self) -> ?(time.Instant, T):
+        if len(self.samples) == 0:
+            return None
+        return self.samples[0]
+
+    def oldest_within(self, window_s: int) -> ?(time.Instant, T):
+        if len(self.samples) == 0:
+            return None
+        if window_s < 0:
+            raise ValueError("Window length must not be negative")
+        latest = self.samples[len(self.samples) - 1]
+        start = _window_start(latest.0, window_s)
+        for sample in self.samples:
+            if sample.0 >= start:
+                return sample
+        return latest
+
+    def span(self, window_s: ?int = None) -> ?((time.Instant, T), (time.Instant, T)):
+        if len(self.samples) == 0:
+            return None
+        latest = self.samples[len(self.samples) - 1]
+        if window_s is None:
+            return (self.samples[0], latest)
+        if window_s is not None:
+            oldest = self.oldest_within(window_s)
+            if oldest is not None:
+                return (oldest, latest)
+        return None
+
+
+class Counter[T(Real, Ord)] (object):
+    series: TimeSeries[T]
+
+    mut def __init__(self, series: ?TimeSeries[T] = None, max_samples: int = 1000):
+        self.series = series if series is not None else TimeSeries(None, max_samples)
+
+    def points(self) -> list[(time.Instant, T)]:
+        return self.series.points()
+
+    def size(self) -> int:
+        return self.series.size()
+
+    mut def clear(self):
+        self.series.clear()
+
+    mut def add(self, value: T, ts: ?time.Instant = None) -> time.Instant:
+        return self.series.add(value, ts)
+
+    def latest(self) -> ?(time.Instant, T):
+        return self.series.latest()
+
+    def delta(self, window_s: ?int = None) -> ?T:
+        span = self.series.span(window_s)
+        if span is not None:
+            start, end = span
+            if end.0 == start.0:
+                return None
+            if end.1 < start.1:
+                return None
+            return end.1 - start.1
+        return None
+
+    def rate(self, window_s: ?int = None) -> ?u64:
+        span = self.series.span(window_s)
+        if span is not None:
+            start, end = span
+            if end.0 == start.0:
+                return None
+            if end.1 < start.1:
+                return None
+            elapsed_us = _elapsed_us(start.0, end.0)
+            if elapsed_us <= 0:
+                return None
+            delta = end.1 - start.1
+            delta_units = delta.__trunc__().__int__()
+            return u64((delta_units * 1000000) // elapsed_us)
+        return None
+
+    def rate_float(self, window_s: ?int = None) -> ?float:
+        span = self.series.span(window_s)
+        if span is not None:
+            start, end = span
+            if end.0 == start.0:
+                return None
+            if end.1 < start.1:
+                return None
+            elapsed_s = end.0.since(start.0).to_float()
+            if elapsed_s <= 0.0:
+                return None
+            delta = end.1 - start.1
+            return delta.__float__() / elapsed_s
+        return None
+
+
+def _after_seconds(ts: time.Instant, seconds: int) -> time.Instant:
+    return ts.add(time.Duration(seconds, 0, ts.clock))
+
+
+def _test_timeseries_span_window(t: testing.SyncT):
+    series: TimeSeries[u64] = TimeSeries()
+    t0 = time.monotonic()
+    t10 = _after_seconds(t0, 10)
+    t20 = _after_seconds(t0, 20)
+
+    series.add(u64(100), t0)
+    series.add(u64(160), t10)
+    series.add(u64(280), t20)
+
+    span = series.span(15)
+    if span is not None:
+        testing.assertEqual(span.0.1, u64(160), None)
+        testing.assertEqual(span.1.1, u64(280), None)
+    else:
+        testing.error("Expected a non-empty span")
+
+
+def _test_counter_full_rate(t: testing.SyncT):
+    counter: Counter[u64] = Counter()
+    t0 = time.monotonic()
+    t20 = _after_seconds(t0, 20)
+
+    counter.add(u64(100), t0)
+    counter.add(u64(280), t20)
+
+    rate = counter.rate()
+    if rate is not None:
+        testing.assertEqual(rate, u64(9), None)
+    else:
+        testing.error("Expected a computed rate")
+
+    rate_float = counter.rate_float()
+    if rate_float is not None:
+        testing.assertTrue(abs(rate_float - 9.0) < 0.000001, None)
+    else:
+        testing.error("Expected a computed float rate")
+
+
+def _test_counter_window_rate(t: testing.SyncT):
+    counter: Counter[u64] = Counter()
+    t0 = time.monotonic()
+    t10 = _after_seconds(t0, 10)
+    t20 = _after_seconds(t0, 20)
+
+    counter.add(u64(100), t0)
+    counter.add(u64(160), t10)
+    counter.add(u64(280), t20)
+
+    rate = counter.rate(15)
+    if rate is not None:
+        testing.assertEqual(rate, u64(12), None)
+    else:
+        testing.error("Expected a computed window rate")
+
+    rate_float = counter.rate_float(15)
+    if rate_float is not None:
+        testing.assertTrue(abs(rate_float - 12.0) < 0.000001, None)
+    else:
+        testing.error("Expected a computed float window rate")
+
+
+def _test_counter_fractional_rate(t: testing.SyncT):
+    counter: Counter[u64] = Counter()
+    t0 = time.monotonic()
+    t2 = _after_seconds(t0, 2)
+
+    counter.add(u64(100), t0)
+    counter.add(u64(103), t2)
+
+    testing.assertEqual(counter.rate(), u64(1), None)
+
+    rate_float = counter.rate_float()
+    if rate_float is not None:
+        testing.assertTrue(abs(rate_float - 1.5) < 0.000001, None)
+    else:
+        testing.error("Expected a computed fractional float rate")
+
+
+def _test_counter_reset_returns_none(t: testing.SyncT):
+    counter: Counter[u64] = Counter()
+    t0 = time.monotonic()
+    t10 = _after_seconds(t0, 10)
+
+    counter.add(u64(100), t0)
+    counter.add(u64(20), t10)
+
+    testing.assertNone(counter.rate(), None)
+    testing.assertNone(counter.rate_float(), None)
+
+
+def _test_timeseries_bounded_size(t: testing.SyncT):
+    series: TimeSeries[u64] = TimeSeries(None, 2)
+    t0 = time.monotonic()
+    t10 = _after_seconds(t0, 10)
+    t20 = _after_seconds(t0, 20)
+
+    series.add(u64(100), t0)
+    series.add(u64(160), t10)
+    series.add(u64(280), t20)
+
+    testing.assertEqual(series.size(), 2, None)
+
+    oldest = series.oldest()
+    latest = series.latest()
+    if oldest is not None:
+        testing.assertEqual(oldest.1, u64(160), None)
+    else:
+        testing.error("Expected oldest sample after trimming")
+    if latest is not None:
+        testing.assertEqual(latest.1, u64(280), None)
+    else:
+        testing.error("Expected latest sample after trimming")
